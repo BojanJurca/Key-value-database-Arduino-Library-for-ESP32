@@ -1,6 +1,11 @@
-// DEBUG: #include <ostream.hpp>
-
 /*
+ * Lightweight STL
+ * Copyright (C) 2026 Bojan Jurca
+ *
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ *
+ *
  * keyValueDatabase.hpp for Arduino (ESP boards with flash disk)
  * 
  * This file is part of Key-value-database-for-Arduino: https://github.com/BojanJurca/Key-value-database-for-Arduino
@@ -10,8 +15,8 @@
  *
  *    - Insert (key, value)                                   - inserts a new key-value pair
  *
- *    - FindBlockOffset (key)                                 - searches (memory) Map for key
- *    - FindValue (key, optional block offset)                - searches (memory) Map for blockOffset connected to key and then it reads the value from (disk) data file (it works slightly faster if block offset is already known, such as during iterations)
+ *    - FindBlockOffset (key)                                 - searches (memory) map for key
+ *    - FindValue (key, optional block offset)                - searches (memory) map for blockOffset connected to key and then it reads the value from (disk) data file (it works slightly faster if block offset is already known, such as during iterations)
  *
  *    - Update (key, new value, optional block offset)        - updates the value associated by the key (it works slightly faster if block offset is already known, such as during iterations)
  *    - Update (key, callback function, optional blockoffset) - if the calculation is made with existing value then this is prefered method, since calculation is performed while database is being loceks
@@ -31,7 +36,7 @@
  *
  * (disk) keyValueDatabase consists of:
  *    - data file
- *    - (memory) Map that keep keys and pointers (offsets) to data in the data file
+ *    - (memory) map that keep keys and pointers (offsets) to data in the data file
  *    - (memory) vector that keeps pointers (offsets) to free blocks in the data file
  *    - semaphore to synchronize (possible) multi-tasking accesses to keyValueDatabase
  *
@@ -42,7 +47,7 @@
  *         32768 is the maximum size of a single data block.
  *       - after the block size number, a key and its value are stored in the block (only if the block is beeing used).
  *
- *    (memory) Map structure:
+ *    (memory) map structure:
  *       - the key is the same key as used for keyValueDatabase
  *       - the value is an offset to data file block containing the data, keyValueDatabase' value will be fetched from there. Data file offset is
  *         stored in uint32_t so maximum data file offest can theoretically be 4294967296, but ESP32 files can't be that large.
@@ -51,9 +56,6 @@
  *       - a free block list vector contains structures with:
  *            - data file offset (uint16_t) of a free block
  *            - size of a free block (int16_t)
- * 
- * Aug 12, 2026, Bojan Jurca
- *  
  */
 
 
@@ -65,23 +67,20 @@
 
     #define __KEY_VALUE_DATABASE_PCT_FREE__ 0.2 // how much space is left free in data block to let data "breed" a little - only makes sense for String values 
 
-    // #define __USE_KEY_VALUE_DATABASE_EXCEPTIONS__   // uncomment this line if you want Map and vector to throw exceptions
-
-
 
     // ----- CODE -----
     
-    #include <Map.hpp>
-    #include <vector.hpp>
+    #include <map.h>
+    #include <vector.h>
     #include <FS.h>
     #include <threadSafeFS.h>
 
 
-    // error flags - only tose not defined in Map.hpp, please, note that all error flgs are negative (char) numbers
+    // error flags - only tose not defined in map.hpp, please, note that all error flgs are negative (char) numbers
     #define err_data_changed    ((signed char) 0b10010000) // -112 - unexpected data value found
     #define err_file_io         ((signed char) 0b10100000) //  -96 - file operation error
     #define err_cant_do_it_now  ((signed char) 0b11000000) //  -64 - for example changing the data while iterating or loading the data if already loaded
-    // the other error codes #defined in Map.hpp and vector.hpp
+    // the other error codes #defined in map.hpp and vector.hpp
     // #define err_ok              ((signed char) 0b00000000)  //    0 - no error
     // #define err_not_unique      ((signed char) 0b10001000)  // -120 - key is not unique
     // #define err_not_found       ((signed char) 0b10000100)  // -124 - key is not found
@@ -91,7 +90,20 @@
 
     static SemaphoreHandle_t __keyValueDatabaseSemaphore__ = xSemaphoreCreateMutex (); 
 
-    template <class keyType, class valueType> class keyValueDatabase : private Map<keyType, uint32_t> {
+    struct freeBlockType {
+        uint32_t blockOffset;
+        int16_t blockSize;
+
+        #ifdef __OSTREAM_H__
+            // print freeBlockType to ostream
+            friend lstd::ostream& operator << (lstd::ostream& os, freeBlockType& fbt) {
+                return os << "{offset:" << fbt.blockOffset << ", size:" << fbt.blockSize << "}";
+            }
+        #endif
+    };
+
+
+    template <class keyType, class valueType> class keyValueDatabase : private lstd::map<keyType, uint32_t> {
         
         friend class Proxy;
   
@@ -128,9 +140,6 @@
 
                 Lock ();
                 if (__dataFile__) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_cant_do_it_now;
-                    #endif
                     __errorFlags__ |= err_cant_do_it_now;
                     Unlock (); 
                     return err_cant_do_it_now;
@@ -145,9 +154,6 @@
                           __dataFile__ = __fileSystem__.open (dataFileName, "r+"); // , false);
                     } else {
                         Unlock (); 
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         Unlock ();
                         return err_file_io;
@@ -156,9 +162,6 @@
 
                 if (__dataFile__.isDirectory ()) {
                     __dataFile__.close ();
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
                     return err_file_io;
@@ -181,13 +184,14 @@
 
                     // DEBUG: cout << "   block read: offset:" << blockOffset << ", size:" << blockSize << ", key:" << key << ", *value:" << value << endl;
 
-                    if (blockSize > 0) { // block containining the data -> insert into Map
-                        signed char e = Map<keyType, uint32_t>::insert (key, (uint32_t) blockOffset);
-                        if (e) { // != OK
+                    if (blockSize > 0) { // block containining the data -> insert into map
+                        lstd::map<keyType, uint32_t>::clearErrorFlags ();
+                        auto r = lstd::map<keyType, uint32_t>::emplace (key, (uint32_t) blockOffset);
+                        if (!r.second) { // != OK
                             __dataFile__.close ();
-                            __errorFlags__ |= Map<keyType, uint32_t>::errorFlags ();
+                            __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                             Unlock (); 
-                            return e;
+                            return lstd::map<keyType, uint32_t>::errorFlags ();
                         }
                     } else { // free block -> insert into __freeBlockList__
                         blockSize = (int16_t) -blockSize;
@@ -236,7 +240,7 @@
             * Returns the number of key-value pairs.
             */
 
-            int size () { return Map<keyType, uint32_t>::size (); }
+            int size () { return lstd::map<keyType, uint32_t>::size (); }
 
 
            /*
@@ -245,36 +249,24 @@
 
             signed char Insert (keyType key, valueType value) {
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 if constexpr (is_same<valueType, String>::value)
                     if (!value) { // if value construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 Lock (); 
                 if (__inIteration__) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_cant_do_it_now;
-                    #endif
                     __errorFlags__ |= err_cant_do_it_now;
                     Unlock (); 
                     return err_cant_do_it_now;
@@ -298,9 +290,6 @@
                     blockSize += sizeof (valueType);
                 }
                 if (blockSize > 32768) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_bad_alloc;
-                    #endif
                     __errorFlags__ |= err_bad_alloc;
                     Unlock (); 
                     return err_bad_alloc;
@@ -325,19 +314,21 @@
                     blockSize = __freeBlocksList__ [freeBlockIndex].blockSize;
                 }
 
-                // 4. update (memory) Map structure 
-                signed char e = Map<keyType, uint32_t>::insert (key, blockOffset);
-                if (e) { // != OK
-                    __errorFlags__ |= e;
+                // 4. update (memory) map structure 
+                lstd::map<keyType, uint32_t>::clearErrorFlags ();
+                auto r = lstd::map<keyType, uint32_t>::emplace (key, (uint32_t) blockOffset);
+                if (!r.second) { // != OK
+                    __dataFile__.close ();
+                    __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                     Unlock (); 
-                    return e;
+                    return lstd::map<keyType, uint32_t>::errorFlags ();
                 }
 
                 // 5. construct the block to be written
                 byte *block = (byte *) malloc (blockSize);
                 if (!block) {
                     // 7. (try to) roll-back
-                    signed char e = Map<keyType, uint32_t>::erase (key);
+                    signed char e = lstd::map<keyType, uint32_t>::erase (key);
                     if (e) { // != OK
                         __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
                         __errorFlags__ |= e;
@@ -345,9 +336,6 @@
                         return e;
                     }
                     // roll-back succeded
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_bad_alloc;
-                    #endif
                     __errorFlags__ |= err_bad_alloc;
                     Unlock (); 
                     return err_bad_alloc;
@@ -370,7 +358,7 @@
                 }
 
                 // 6. write block to __dataFile__
-                e = __writeAndFlush__ (block, blockSize, blockOffset);
+                signed char e = __writeAndFlush__ (block, blockSize, blockOffset);
                 if (e != err_ok) {
                     free (block);
 
@@ -382,17 +370,14 @@
                         Unlock ();
                         return err_file_io;
                     }
-                    if (Map<keyType, uint32_t>::erase (key) != err_ok) {
+                    if (lstd::map<keyType, uint32_t>::erase (key) != err_ok) {
                         // we couldn't erase index entry - this is unrecoverable error
                         __dataFile__.close ();
-                        __errorFlags__ |= Map<keyType, uint32_t>::errorFlags ();
+                        __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                         Unlock (); 
                         return err_file_io;
                     }
                     // roll-back succeded
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     // __errorFlags__ |= err_file_io; already set by __writeAndFlush__
                     Unlock (); 
                     return err_file_io;
@@ -411,28 +396,25 @@
 
 
            /*
-            *  Retrieve blockOffset from (memory) Map, so it is fast.
+            *  Retrieve blockOffset from (memory) map, so it is fast.
             */
 
             signed char FindBlockOffset (keyType key, uint32_t& blockOffset) {
                 if constexpr (is_same<keyType, String>::value)                                                                          // if key is of type String ... (if anyone knows hot to do this in compile-time a feedback is welcome)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 Lock ();
-                Map<keyType, uint32_t>::clearErrorFlags ();
-                auto p = Map<keyType, uint32_t>::find (key);
-                if (p != Map<keyType, uint32_t>::end ()) { // if found
+                lstd::map<keyType, uint32_t>::clearErrorFlags ();
+                auto p = lstd::map<keyType, uint32_t>::find (key);
+                if (p != nullptr) { // if found
                     blockOffset = p->second;
                     Unlock ();  
                     return err_ok;
                 } else { // not found or error
-                    signed char e = Map<keyType, uint32_t>::errorFlags ();
+                    signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
                     if (e) { // error
                         __errorFlags__ |= e;
                         Unlock ();  
@@ -454,18 +436,12 @@
                 // DEBUG: cout << "FindValue (" << key << ", " << "..." << ", " << blockOffset << ")";
 
                 if (!__dataFile__) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -474,11 +450,11 @@
 
                 Lock (); 
 
-                if (blockOffset == 0xFFFFFFFF) { // if block offset was not specified find it from Map
-                    Map<keyType, uint32_t>::clearErrorFlags ();
-                    auto p = Map<keyType, uint32_t>::find (key); 
-                    if (p == Map<keyType, uint32_t>::end ()) { // if not found or error
-                        signed char e = Map<keyType, uint32_t>::errorFlags ();
+                if (blockOffset == 0xFFFFFFFF) { // if block offset was not specified find it from map
+                    lstd::map<keyType, uint32_t>::clearErrorFlags ();
+                    auto p = lstd::map<keyType, uint32_t>::find (key); 
+                    if (!p) { // if not found or error
+                        signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
                         if (e) { // error
                             __errorFlags__ |= e;
                             Unlock ();  
@@ -501,17 +477,11 @@
                         Unlock ();  
                         return err_ok; // success  
                     } else {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_data_changed;
-                        #endif
                         __errorFlags__ |= err_data_changed;
                         Unlock ();  
                         return err_data_changed; // shouldn't happen, but check anyway ...
                     }
                 } else {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     Unlock ();  
                     return err_file_io; 
@@ -530,27 +500,18 @@
                 bool reuseTheSameBlock = false;
 
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 if constexpr (is_same<valueType, String>::value)
                     if (!newValue) { // if newValue construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -560,10 +521,10 @@
                 // 1. get blockOffset
                 if (!pBlockOffset) { // find block offset if not provided by the calling program
       
-                    Map<keyType, uint32_t>::clearErrorFlags ();
-                    auto p = Map<keyType, uint32_t>::find (key);
-                    if (p == Map<keyType, uint32_t>::end ()) { // if not found
-                        signed char e = Map<keyType, uint32_t>::errorFlags ();
+                    lstd::map<keyType, uint32_t>::clearErrorFlags ();
+                    auto p = lstd::map<keyType, uint32_t>::find (key);
+                    if (!p) { // if not found
+                        signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
                         if (e) { // error
                             __errorFlags__ |= e;
                             Unlock ();  
@@ -575,7 +536,7 @@
                         }
                     }
                     pBlockOffset = &(p->second);
-                    // DEBUG: cout << "   blockOffset (found in Map):" << *pBlockOffset << endl;
+                    // DEBUG: cout << "   blockOffset (found in map):" << *pBlockOffset << endl;
                 } else {
                     // DEBUG: cout << "   blockOffset (provided a s argument):" << *pBlockOffset << endl;
                 }
@@ -595,9 +556,6 @@
                 // DEBUG: cout << "   blockSize:" << blockSize << endl;
                 
                 if (blockSize <= 0 || storedKey != key) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_data_changed;
-                    #endif
                     __errorFlags__ |= err_data_changed;
                     Unlock ();  
                     return err_data_changed; // shouldn't happen, but check anyway ...
@@ -621,9 +579,6 @@
                     newBlockSize += sizeof (valueType);
                 }
                 if (newBlockSize > 32768) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_bad_alloc;
-                    #endif
                     __errorFlags__ |= err_bad_alloc;
                     Unlock ();
                     return err_bad_alloc;
@@ -658,9 +613,6 @@
 
                     if (__writeAndFlush__ (pBuffer, bufferSize, dataFileOffset) != err_ok) {
                         __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         Unlock ();  
                         return err_file_io;
@@ -696,9 +648,6 @@
                     // 8. construct the block to be written
                     byte *block = (byte *) malloc (newBlockSize);
                     if (!block) {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         Unlock (); 
                         return err_bad_alloc;
@@ -729,9 +678,6 @@
                             // can't roll-back 
                             __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
                         }
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         Unlock (); 
                         return err_file_io;
@@ -750,9 +696,6 @@
                         blockSize = (int16_t) -blockSize;
                         if (__writeAndFlush__ ((byte *) &blockSize, sizeof (blockSize), *pBlockOffset) != err_ok) {
                             __dataFile__.close (); // data file is corrupt (it contains two entries with the same key) and it si not likely we can roll it back
-                            #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                throw err_file_io;
-                            #endif
                             __errorFlags__ |= err_file_io;
                             Unlock (); 
                             return err_file_io;
@@ -761,7 +704,7 @@
 
                     // update __freeBlocklist__ vector
                     __freeBlocksList__.push_back ( {*pBlockOffset, (int16_t) -blockSize} ); // key-value database will continue working even if this fails
-                    // update Map index
+                    // update map index
                     *pBlockOffset = newBlockOffset; // there is no reason this would fail
                 }
 
@@ -779,18 +722,12 @@
                 // DEBUG: cout << "Update with callback (" << key << ", " << "callback" << ", " << (pBlockOffset ? String (*pBlockOffset) : String ("NULL")) << ")\n";
 
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -827,27 +764,18 @@
                 // DEBUG: cout << "Upsert (" << key << ", " << newValue << ")\n";
 
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 if constexpr (is_same<valueType, String>::value)
                     if (!newValue) { // if newValue construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -869,27 +797,18 @@
 
             signed char Upsert (keyType key, void (*updateCallback) (valueType &value), valueType defaultValue) {
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
 
                 if constexpr (is_same<valueType, String>::value)
                     if (!defaultValue) { // if defaultValue construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -908,18 +827,12 @@
 
             signed char Upsert (keyType key, void (*upsertCallback) (valueType &value), uint32_t *pBlockOffset = NULL) {
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -962,18 +875,12 @@
                 // DEBUG: cout << "Delte (" << key << ")\n";
 
                 if (!__dataFile__) { 
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
                 if constexpr (is_same<keyType, String>::value)
                     if (!key) { // if key construction failed
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_bad_alloc;
-                        #endif
                         __errorFlags__ |= err_bad_alloc;
                         return err_bad_alloc;
                     }
@@ -981,9 +888,6 @@
                 Lock (); 
 
                 if (__inIteration__) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_cant_do_it_now;
-                    #endif
                     __errorFlags__ |= err_cant_do_it_now;
                     Unlock (); 
                     return err_cant_do_it_now;
@@ -999,34 +903,25 @@
 
                 // 2. read the block size
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
                     return err_file_io;
                 }
                 int16_t blockSize;
                 if (__dataFile__.read ((uint8_t *) &blockSize, sizeof (blockSize)) != sizeof (blockSize)) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
                     return err_file_io;
                 }
 
                 if (blockSize < 0) { // the block is alredy free, this shouldn't happen, but check anyway ...
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_data_changed;
-                    #endif
                     __errorFlags__ |= err_data_changed;
                     Unlock (); 
                     return err_data_changed; 
                 }
 
-                // 3. erase the key from Map
-                e = Map<keyType, uint32_t>::erase (key);
+                // 3. erase the key from map
+                e = lstd::map<keyType, uint32_t>::erase (key);
                 if (e) { // != OK
                     __errorFlags__ |= e;
                     Unlock (); 
@@ -1037,11 +932,8 @@
                 blockSize = -blockSize;
                 if (__writeAndFlush__ ((byte *) &blockSize, sizeof (blockSize), blockOffset) != err_ok) {
                     // 5. (try to) roll-back
-                    if (Map<keyType, uint32_t>::insert (key, blockOffset) != err_ok)
+                    if (!lstd::map<keyType, uint32_t>::emplace (key, blockOffset).second)
                         __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost the file, this would cause all disk related operations from now on to fail
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
                     return err_file_io;
@@ -1079,9 +971,6 @@
 
                         if constexpr (is_same<keyType, String>::value)
                             if (!__key__) { // if __key__ construction failed
-                                #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                    throw err_bad_alloc;
-                                #endif
                                 __parent__->__errorFlags__ |= err_bad_alloc;
                             }
 
@@ -1109,9 +998,6 @@
                         
                         if constexpr (is_same<valueType, String>::value) {
                             if (!value) { // if value construction failed
-                                #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                    throw err_bad_alloc;
-                                #endif
                                 __parent__->__errorFlags__ |= err_bad_alloc;
                                 return *this;
                             }
@@ -1175,9 +1061,6 @@
 
                         if constexpr (is_same<valueType, String>::value) {
                             if (!other) { // if other construction failed
-                                #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                    throw err_bad_alloc;
-                                #endif
                                 __parent__->__errorFlags__ |= err_bad_alloc;
                                 return *this;
                             }
@@ -1246,13 +1129,10 @@
             signed char Truncate () {
                 // remember file name before closing it
                 char dataFileName [255];
-                strcpy (dataFileName, __dataFile__.path ());
+                strcpy (dataFileName, __dataFile__.path ().c_str ());
 
                 Lock (); 
                     if (__inIteration__) {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_cant_do_it_now;
-                        #endif
                         __errorFlags__ |= err_cant_do_it_now;
                         Unlock (); 
                         return err_cant_do_it_now;
@@ -1264,9 +1144,6 @@
                     if (__dataFile__) {
                         __dataFile__.close (); 
                     } else {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         Unlock ();  
                         return err_file_io;
@@ -1274,16 +1151,13 @@
 
                     __dataFile__ = __fileSystem__.open (dataFileName, "r+"); // , false);
                     if (!__dataFile__) {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         Unlock ();  
                         return err_file_io;
                     }
 
                     __dataFileSize__ = 0; 
-                    Map<keyType, uint32_t>::clear ();
+                    lstd::map<keyType, uint32_t>::clear ();
                     __freeBlocksList__.clear ();
                 Unlock ();  
                 return err_ok;
@@ -1315,11 +1189,11 @@
                 uint32_t blockOffset; // __dataFile__ offset of block containing both: key-value pair
             };        
 
-            class iterator : public Map<keyType, uint32_t>::iterator {
+            class iterator : public lstd::map<keyType, uint32_t>::iterator {
                 public:
             
                     // there are 2 cases when constructor gets called: begin (pointToFirstPair = true) and end (pointToFirstPair = false) 
-                    iterator (keyValueDatabase* pkvp, bool pointToFirstPair) : Map<keyType, uint32_t>::iterator (pkvp, pointToFirstPair) {
+                    iterator (keyValueDatabase* pkvp, bool pointToFirstPair) : lstd::map<keyType, uint32_t>::iterator (pkvp, pointToFirstPair) {
                         __pkvp__ = pkvp;
                     }
 
@@ -1330,7 +1204,7 @@
                         }
                     }
 
-                    keyBlockOffsetPair& operator * () { return (keyBlockOffsetPair&) Map<keyType, uint32_t>::iterator::operator *(); }
+                    keyBlockOffsetPair& operator * () { return (keyBlockOffsetPair&) lstd::map<keyType, uint32_t>::iterator::operator *(); }
 
                     // this will tell if iterator is valid (if there are not elements the iterator can not be valid)
                     operator bool () const { return __pkvp__->size () > 0; }
@@ -1404,7 +1278,7 @@
 /*
             void debug (const char * msg = "") {
                 cout << "\n   --- DEBUG: " << msg << " ---\n";
-                cout << "   Map:" << static_cast<Map<keyType, uint32_t>&>(*this) << endl;
+                cout << "   map:" << static_cast<lstd::map<keyType, uint32_t>&>(*this) << endl;
                 cout << "   __freeBlocksList__:" << __freeBlocksList__ << endl; 
             }
 */
@@ -1424,9 +1298,6 @@
 
             signed char __writeAndFlush__ (byte *block, uint16_t blockSize, uint32_t blockOffset) {
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     // DEBUG: cout << "   seek error in __writeAndFlush__ (...," << blockSize << ", " << blockOffset << ")\n"; 
                     return err_file_io;
@@ -1439,9 +1310,6 @@
                 __dataFile__.flush ();
 
                 if (written != blockSize || newExpectedFileSize != __dataFile__.size ()) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     // DEBUG: cout << "   write error in __writeAndFlush__ (...," << blockSize << ", " << blockOffset << ")   written=" << written << ", blockSize=" << blockSize << ", newExpectedFileSize=" << newExpectedFileSize << ", __dataFile__.size ()=" << __dataFile__.size () << ", appendFile=" << appendFile << endl;
                     return err_file_io;
@@ -1451,18 +1319,7 @@
                 return err_ok;
             }
 
-
-            struct freeBlockType {
-                uint32_t blockOffset;
-                int16_t blockSize;
-            };
-            #ifdef __OSTREAM_HPP__
-                // print freeBlockType to ostream
-                friend ostream& operator << (ostream& os, freeBlockType& fbt) {
-                    return os << "{offset:" << fbt.blockOffset << ", size:" << fbt.blockSize << "}";
-                }
-            #endif
-            vector<freeBlockType> __freeBlocksList__;
+            lstd::vector<freeBlockType> __freeBlocksList__;
 
             SemaphoreHandle_t __semaphore__ = xSemaphoreCreateRecursiveMutex (); 
 
@@ -1484,18 +1341,12 @@
             signed char __readBlock__ (int16_t& blockSize, keyType& key, valueType& value, uint32_t blockOffset, bool skipReadingValue = false) {
                 // reposition file pointer to the beginning of a block
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;
                     return err_file_io;
                 }
 
                 // read block size
                 if (__dataFile__.read ((uint8_t *) &blockSize, sizeof (int16_t)) != sizeof (blockSize)) {
-                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                        throw err_file_io;
-                    #endif
                     __errorFlags__ |= err_file_io;                    
                     return err_file_io;
                 }
@@ -1512,9 +1363,6 @@
                             char c = (char) __dataFile__.read (); 
                             if (!c) break;
                             if (!key.concat (c)) {
-                                #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                    throw err_bad_alloc;
-                                #endif
                                 __errorFlags__ |= err_bad_alloc;
                                 return err_bad_alloc;
                             }
@@ -1522,9 +1370,6 @@
                 } else {
                     // fixed size key                
                     if (__dataFile__.read ((uint8_t *) &key, sizeof (key)) != sizeof (key)) {
-                        #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                            throw err_file_io;
-                        #endif
                         __errorFlags__ |= err_file_io;
                         return err_file_io;
                     }                                
@@ -1538,9 +1383,6 @@
                                 char c = (char) __dataFile__.read (); 
                                 if (!c) break;
                                 if (!value.concat (c)) {
-                                    #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                        throw err_bad_alloc;
-                                    #endif
                                     __errorFlags__ |= err_bad_alloc;
                                     return err_bad_alloc;     
                                 }
@@ -1548,9 +1390,6 @@
                     } else {
                         // fixed size value               
                         if (__dataFile__.read ((uint8_t *) &value, sizeof (value)) != sizeof (value)) {
-                            #ifdef __USE_KEY_VALUE_DATABASE_EXCEPTIONS__
-                                throw err_file_io;
-                            #endif
                             __errorFlags__ |= err_file_io;
                             return err_file_io;      
                         }                                
