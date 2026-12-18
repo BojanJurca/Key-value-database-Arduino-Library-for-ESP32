@@ -1,72 +1,19 @@
 /*
- * Lightweight STL
- * Copyright (C) 2026 Bojan Jurca
+ * Key-value database
+ *
+ * Bojan Jurca with Copilot and Gemini, 2026
  *
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
- *
- *
  * keyValueDatabase.hpp for Arduino (ESP boards with flash disk)
- * 
- * This file is part of Key-value-database-for-Arduino: https://github.com/BojanJurca/Key-value-database-for-Arduino
- *
- * Key-value-database-for-Arduino may be used as a simple database with the following functions (see examples in BasicUsage.ino).
- * The functions are thread-safe:
- *
- *    - Insert (key, value)                                   - inserts a new key-value pair
- *
- *    - FindBlockOffset (key)                                 - searches (memory) map for key
- *    - FindValue (key, optional block offset)                - searches (memory) map for blockOffset connected to key and then it reads the value from (disk) data file (it works slightly faster if block offset is already known, such as during iterations)
- *
- *    - Update (key, new value, optional block offset)        - updates the value associated by the key (it works slightly faster if block offset is already known, such as during iterations)
- *    - Update (key, callback function, optional blockoffset) - if the calculation is made with existing value then this is prefered method, since calculation is performed while database is being loceks
- *
- *    - Upsert (key, new value)                               - update the value if the key already exists, else insert a new one
- *    - Upsert (key, callback function, default value)        - if the calculation is made with existing value then this is prefered method, since calculation is performed while database is being loceks
- *
- *    - Delete (key)                                          - deletes key-value pair identified by the key
- *    - Truncate                                              - deletes all key-value pairs
- *
- *    - Iterate                                               - iterate (list) through all the keys and their blockOffsets with an Iterator
- *
- *    - Lock                                                  - locks (takes the semaphore) to (temporary) prevent other tasks accessing keyValueDatabase
- *    - Unlock                                                - frees the lock
- *
- * Data storage structure used for keyValueDatabase:
- *
- * (disk) keyValueDatabase consists of:
- *    - data file
- *    - (memory) map that keep keys and pointers (offsets) to data in the data file
- *    - (memory) vector that keeps pointers (offsets) to free blocks in the data file
- *    - semaphore to synchronize (possible) multi-tasking accesses to keyValueDatabase
- *
- *    (disk) data file structure:
- *       - data file consists consecutive of blocks
- *       - Each block starts with int16_t number which denotes the size of the block (in bytes). If the number is positive the block is considered to be used
- *         with useful data, if the number is negative the block is considered to be deleted (free). Positive int16_t numbers can vary from 0 to 32768, so
- *         32768 is the maximum size of a single data block.
- *       - after the block size number, a key and its value are stored in the block (only if the block is beeing used).
- *
- *    (memory) map structure:
- *       - the key is the same key as used for keyValueDatabase
- *       - the value is an offset to data file block containing the data, keyValueDatabase' value will be fetched from there. Data file offset is
- *         stored in uint32_t so maximum data file offest can theoretically be 4294967296, but ESP32 files can't be that large.
- *
- *    (memory) vector structure:
- *       - a free block list vector contains structures with:
- *            - data file offset (uint16_t) of a free block
- *            - size of a free block (int16_t)
  */
-
 
 #ifndef __KEY_VALUE_DATABASE_HPP__
     #define __KEY_VALUE_DATABASE_HPP__
 
-
     // ----- TUNNING PARAMETERS -----
 
     #define __KEY_VALUE_DATABASE_PCT_FREE__ 0.2 // how much space is left free in data block to let data "breed" a little - only makes sense for String values 
-
 
     // ----- CODE -----
     
@@ -75,18 +22,10 @@
     #include <FS.h>
     #include <threadSafeFS.h>
 
-
-    // error flags - only tose not defined in map.hpp, please, note that all error flgs are negative (char) numbers
+    // error flags
     #define err_data_changed    ((signed char) 0b10010000) // -112 - unexpected data value found
     #define err_file_io         ((signed char) 0b10100000) //  -96 - file operation error
     #define err_cant_do_it_now  ((signed char) 0b11000000) //  -64 - for example changing the data while iterating or loading the data if already loaded
-    // the other error codes #defined in map.hpp and vector.hpp
-    // #define err_ok              ((signed char) 0b00000000)  //    0 - no error
-    // #define err_not_unique      ((signed char) 0b10001000)  // -120 - key is not unique
-    // #define err_not_found       ((signed char) 0b10000100)  // -124 - key is not found
-    // #define err_out_of_range    ((signed char) 0b10000010)  // -126 - invalid index      
-    // #define err_bad_alloc       ((signed char) 0b10000001)  // -127 - out of memory
-
 
     static SemaphoreHandle_t __keyValueDatabaseSemaphore__ = xSemaphoreCreateMutex (); 
 
@@ -95,7 +34,6 @@
         int16_t blockSize;
 
         #ifdef __OSTREAM_H__
-            // print freeBlockType to ostream
             friend lstd::ostream& operator << (lstd::ostream& os, freeBlockType& fbt) {
                 return os << "{offset:" << fbt.blockOffset << ", size:" << fbt.blockSize << "}";
             }
@@ -106,38 +44,48 @@
     template <class keyType, class valueType> class keyValueDatabase : private lstd::map<keyType, uint32_t> {
         
         friend class Proxy;
-  
+
         private:
 
             signed char __errorFlags__ = 0;
-
             threadSafeFS::FS& __fileSystem__;
+
+            mutable valueType __dummyValue1__ = {};
+            mutable valueType __dummyValue2__ = {};
+
+            template <bool IsTrivial = lstd::is_trivially_copyable<valueType>::value>
+            typename lstd::enable_if<IsTrivial, valueType&>::type
+            __reset_dummy__ () const {
+                __dummyValue1__ = __dummyValue2__;
+                return __dummyValue1__;
+            }
+
+            template <bool IsTrivial = lstd::is_trivially_copyable<valueType>::value>
+            typename lstd::enable_if<!IsTrivial, valueType&>::type
+            __reset_dummy__ () const {
+                __dummyValue1__.valueType::~valueType();
+                new (&__dummyValue1__) valueType(__dummyValue2__);
+                return __dummyValue1__;
+            }
 
         public:
 
-            signed char errorFlags () { return __errorFlags__ & 0b01111111; }
+            signed char errorFlags () const { return __errorFlags__ & 0b01111111; }
             void clearErrorFlags () { __errorFlags__ = 0; }
 
-            keyValueDatabase (threadSafeFS::FS& fileSystem) :  __fileSystem__ (fileSystem) {}
-            // if there is only one file system add more simple constructor
+            keyValueDatabase (threadSafeFS::FS& fileSystem) : __fileSystem__ (fileSystem) {}
             #if TSFS_FS_COUNT == 1
-                keyValueDatabase () :  __fileSystem__ (tsfs) {}
+                keyValueDatabase () : __fileSystem__ (tsfs) {}
             #endif
 
             ~keyValueDatabase () { 
                 Close ();
             } 
 
-
            /*
             *  Loads the data from data file.
-            *  
             */
-            
             signed char Open (const char *dataFileName) {
-
-                // DEBUG: cout << "Open (" << dataFileName << ")\n";
-
                 Lock ();
                 if (__dataFile__) {
                     __errorFlags__ |= err_cant_do_it_now;
@@ -145,15 +93,13 @@
                     return err_cant_do_it_now;
                 }
 
-                // load new data
-                __dataFile__ = __fileSystem__.open (dataFileName, "r+"); // , false);
+                __dataFile__ = __fileSystem__.open (dataFileName, "r+");
                 if (!__dataFile__) {
-                    __dataFile__ = __fileSystem__.open (dataFileName, "w"); // , true);
+                    __dataFile__ = __fileSystem__.open (dataFileName, "w");
                     if (__dataFile__) {
-                          __dataFile__.close (); 
-                          __dataFile__ = __fileSystem__.open (dataFileName, "r+"); // , false);
+                        __dataFile__.close (); 
+                        __dataFile__ = __fileSystem__.open (dataFileName, "r+");
                     } else {
-                        Unlock (); 
                         __errorFlags__ |= err_file_io;
                         Unlock ();
                         return err_file_io;
@@ -170,33 +116,31 @@
                 __dataFileSize__ = __dataFile__.size ();         
                 uint64_t blockOffset = 0;
 
-                while (blockOffset < __dataFileSize__ && blockOffset < 0xFFFFFFFF) { // max uint32_t
+                while (blockOffset < __dataFileSize__ && blockOffset < 0xFFFFFFFF) {
                     int16_t blockSize;
                     keyType key;
                     valueType value;
 
                     signed char e = __readBlock__ (blockSize, key, value, (uint32_t) blockOffset, true);
-                    if (e) { // != OK
+                    if (e) {
                         __dataFile__.close ();
                         Unlock (); 
                         return e;
                     }
 
-                    // DEBUG: cout << "   block read: offset:" << blockOffset << ", size:" << blockSize << ", key:" << key << ", *value:" << value << endl;
-
-                    if (blockSize > 0) { // block containining the data -> insert into map
+                    if (blockSize > 0) {
                         lstd::map<keyType, uint32_t>::clearErrorFlags ();
                         auto r = lstd::map<keyType, uint32_t>::emplace (key, (uint32_t) blockOffset);
-                        if (!r.second) { // != OK
+                        if (!r.second) {
                             __dataFile__.close ();
                             __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                             Unlock (); 
                             return lstd::map<keyType, uint32_t>::errorFlags ();
                         }
-                    } else { // free block -> insert into __freeBlockList__
+                    } else {
                         blockSize = (int16_t) -blockSize;
                         signed char e = __freeBlocksList__.push_back ( {(uint32_t) blockOffset, blockSize} );
-                        if (e) { // != OK
+                        if (e) {
                             __dataFile__.close ();
                             __errorFlags__ |= __freeBlocksList__.errorFlags ();
                             Unlock (); 
@@ -211,59 +155,33 @@
                 return err_ok;
             }
 
-
             void Close () {
                 if (__dataFile__) {
                     __dataFile__.close ();
                 }
             }
 
-
-           /*
-            *  Returns true if the data has already been successfully loaded from data file.
-            *  
-            */
-
-            bool Opened () {
+            bool Opened () const {
                 return __dataFile__;
             }
 
+            unsigned long dataFileSize () const { return __dataFileSize__; } 
+
+            int size () const { return lstd::map<keyType, uint32_t>::size (); }
 
            /*
-            * Returns the lenght of a data file.
+            *  Inserts a new key-value pair.
             */
-
-            unsigned long dataFileSize () { return __dataFileSize__; } 
-
-
-           /*
-            * Returns the number of key-value pairs.
-            */
-
-            int size () { return lstd::map<keyType, uint32_t>::size (); }
-
-
-           /*
-            *  Inserts a new key-value pair, returns OK or one of the error codes.
-            */
-
-            signed char Insert (keyType key, valueType value) {
+            signed char Insert (const keyType& key, const valueType& value) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
-
-                if constexpr (is_same<valueType, String>::value)
-                    if (!value) { // if value construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key) || !lstd::__is_valid__ (value)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
                 if (__inIteration__) {
@@ -272,20 +190,19 @@
                     return err_cant_do_it_now;
                 }
 
-                // 1. get ready for writting into __dataFile__
-                size_t dataSize = sizeof (int16_t); // block size information
+                size_t dataSize = sizeof (int16_t);
                 size_t blockSize = dataSize;
-                if constexpr (is_same<keyType, String>::value) {
-                    dataSize += (key.length () + 1); // add 1 for closing 0
-                    blockSize += (key.length () + 1) + 0.5 + (key.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__; // add PCT_FREE for Strings
-                } else { // fixed size key
+                if constexpr (lstd::is_same<keyType, String>::value) {
+                    dataSize += (key.length () + 1);
+                    blockSize += (key.length () + 1) + 0.5 + (key.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__;
+                } else {
                     dataSize += sizeof (keyType);
                     blockSize += sizeof (keyType);
                 }                
-                if constexpr (is_same<valueType, String>::value) {
-                    dataSize += (value.length () + 1); // add 1 for closing 0
-                    blockSize += (value.length () + 1) + 0.5 + (value.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__; // add PCT_FREE for Strings
-                } else { // fixed size value
+                if constexpr (lstd::is_same<valueType, String>::value) {
+                    dataSize += (value.length () + 1);
+                    blockSize += (value.length () + 1) + 0.5 + (value.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__;
+                } else {
                     dataSize += sizeof (valueType);
                     blockSize += sizeof (valueType);
                 }
@@ -295,7 +212,6 @@
                     return err_bad_alloc;
                 }
 
-                // 2. search __freeBlocksList__ for most suitable free block, if it exists
                 int freeBlockIndex = -1;
                 uint32_t minWaste = 0xFFFFFFFF;
                 for (int i = 0; i < __freeBlocksList__.size (); i ++) {
@@ -305,37 +221,30 @@
                     }
                 }
 
-                // 3. reposition __dataFile__ pointer
                 uint32_t blockOffset;                
-                if (freeBlockIndex == -1) { // append data to the end of __dataFile__
+                if (freeBlockIndex == -1) {
                     blockOffset = __dataFileSize__;
-                } else { // writte data to free block in __dataFile__
+                } else {
                     blockOffset = __freeBlocksList__ [freeBlockIndex].blockOffset;
                     blockSize = __freeBlocksList__ [freeBlockIndex].blockSize;
                 }
 
-                // 4. update (memory) map structure 
                 lstd::map<keyType, uint32_t>::clearErrorFlags ();
                 auto r = lstd::map<keyType, uint32_t>::emplace (key, (uint32_t) blockOffset);
-                if (!r.second) { // != OK
-                    __dataFile__.close ();
+                if (!r.second) {
                     __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                     Unlock (); 
                     return lstd::map<keyType, uint32_t>::errorFlags ();
                 }
 
-                // 5. construct the block to be written
                 byte *block = (byte *) malloc (blockSize);
                 if (!block) {
-                    // 7. (try to) roll-back
-                    signed char e = lstd::map<keyType, uint32_t>::erase (key);
-                    if (e) { // != OK
-                        __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
-                        __errorFlags__ |= e;
+                    if (lstd::map<keyType, uint32_t>::erase (key) == 0) {
+                        __dataFile__.close ();
+                        __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags();
                         Unlock (); 
-                        return e;
+                        return err_bad_alloc;
                     }
-                    // roll-back succeded
                     __errorFlags__ |= err_bad_alloc;
                     Unlock (); 
                     return err_bad_alloc;
@@ -344,78 +253,66 @@
                 int16_t i = 0;
                 int16_t bs = (int16_t) blockSize;
                 memcpy (block + i, &bs, sizeof (bs)); i += sizeof (bs);
-                if constexpr (is_same<keyType, String>::value) {
-                    size_t l = key.length () + 1; // add 1 for closing 0
+                if constexpr (lstd::is_same<keyType, String>::value) {
+                    size_t l = key.length () + 1;
                     memcpy (block + i, key.c_str (), l); i += l;
-                } else { // fixed size key
+                } else {
                     memcpy (block + i, &key, sizeof (key)); i += sizeof (key);
                 }       
-                if constexpr (is_same<valueType, String>::value) {
-                    size_t l = value.length () + 1; // add 1 for closing 0
+                if constexpr (lstd::is_same<valueType, String>::value) {
+                    size_t l = value.length () + 1;
                     memcpy (block + i, value.c_str (), l); i += l;
-                } else { // fixed size value
+                } else {
                     memcpy (block + i, &value, sizeof (value)); i += sizeof (value);
                 }
 
-                // 6. write block to __dataFile__
                 signed char e = __writeAndFlush__ (block, blockSize, blockOffset);
                 if (e != err_ok) {
                     free (block);
-
-                    // 9. (try to) roll-back
-                    bs = -bs; // mark block as deleted (empty)
+                    bs = -bs;
                     if (__writeAndFlush__ ((byte *) &bs, sizeof (bs), blockOffset) != err_ok) {
-                        // we couldn't mark block as deleted - this is unrecoverable error
                         __dataFile__.close ();
                         Unlock ();
                         return err_file_io;
                     }
-                    if (lstd::map<keyType, uint32_t>::erase (key) != err_ok) {
-                        // we couldn't erase index entry - this is unrecoverable error
+                    if (lstd::map<keyType, uint32_t>::erase (key) == 0) {
                         __dataFile__.close ();
                         __errorFlags__ |= lstd::map<keyType, uint32_t>::errorFlags ();
                         Unlock (); 
                         return err_file_io;
                     }
-                    // roll-back succeded
-                    // __errorFlags__ |= err_file_io; already set by __writeAndFlush__
                     Unlock (); 
                     return err_file_io;
                 }
 
-                // __writeAndFlush__ succeeded
                 free (block);
 
-                // 8. roll-out
-                if (freeBlockIndex != -1) // we reused deleted block, erase it from __freeBlockList__
-                    __freeBlocksList__.erase (__freeBlocksList__.begin () + freeBlockIndex); // doesn't fail
+                if (freeBlockIndex != -1)
+                    __freeBlocksList__.erase (__freeBlocksList__.begin () + freeBlockIndex);
                 
                 Unlock (); 
                 return err_ok;
             }
 
-
            /*
-            *  Retrieve blockOffset from (memory) map, so it is fast.
+            *  Retrieve blockOffset from (memory) map.
             */
-
-            signed char FindBlockOffset (keyType key, uint32_t& blockOffset) {
-                if constexpr (is_same<keyType, String>::value)                                                                          // if key is of type String ... (if anyone knows hot to do this in compile-time a feedback is welcome)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+            signed char FindBlockOffset (const keyType& key, uint32_t& blockOffset) {
+                if (!lstd::__is_valid__ (key)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock ();
                 lstd::map<keyType, uint32_t>::clearErrorFlags ();
                 auto p = lstd::map<keyType, uint32_t>::find (key);
-                if (p != nullptr) { // if found
+                if (p != nullptr) {
                     blockOffset = p->second;
                     Unlock ();  
                     return err_ok;
-                } else { // not found or error
+                } else {
                     signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
-                    if (e) { // error
+                    if (e) {
                         __errorFlags__ |= e;
                         Unlock ();  
                         return e;
@@ -426,41 +323,34 @@
                 }
             }
 
-
            /*
-            *  Reads the value from (disk) __dataFile__, so it is slow. 
+            *  Reads the value from (disk) __dataFile__.
             */
-
-            signed char FindValue (keyType key, valueType *value, uint32_t blockOffset = 0xFFFFFFFF) { 
-
-                // DEBUG: cout << "FindValue (" << key << ", " << "..." << ", " << blockOffset << ")";
-
+            signed char FindValue (const keyType& key, valueType *value, uint32_t blockOffset = 0xFFFFFFFF) { 
                 if (!__dataFile__) {
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 keyType storedKey = {};
 
                 Lock (); 
 
-                if (blockOffset == 0xFFFFFFFF) { // if block offset was not specified find it from map
+                if (blockOffset == 0xFFFFFFFF) {
                     lstd::map<keyType, uint32_t>::clearErrorFlags ();
                     auto p = lstd::map<keyType, uint32_t>::find (key); 
-                    if (!p) { // if not found or error
+                    if (!p) {
                         signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
-                        if (e) { // error
+                        if (e) {
                             __errorFlags__ |= e;
                             Unlock ();  
                             return e;
                         } else {
-                            // __errorFlags__ |= err_not_found; // do not flag tis error, just return err_not_found
                             Unlock ();
                             return err_not_found;
                         }
@@ -470,16 +360,13 @@
 
                 int16_t blockSize;
                 if (!__readBlock__ (blockSize, storedKey, *value, blockOffset)) {
-
-                    // DEBUG: cout << "   blockSize:" << blockSize << ", storedKey:" << storedKey << ", value:" << *value << ", blockOffset:" << blockOffset << endl;
-
                     if (blockSize > 0 && storedKey == key) {
                         Unlock ();  
-                        return err_ok; // success  
+                        return err_ok;
                     } else {
                         __errorFlags__ |= err_data_changed;
                         Unlock ();  
-                        return err_data_changed; // shouldn't happen, but check anyway ...
+                        return err_data_changed;
                     }
                 } else {
                     __errorFlags__ |= err_file_io;
@@ -488,15 +375,10 @@
                 } 
             }
 
-
            /*
-            *  Updates the value associated with the key
+            *  Updates the value associated with the key.
             */
-
-            signed char Update (keyType key, valueType newValue, uint32_t *pBlockOffset = NULL) {
-
-                // DEBUG: cout << "Update (" << key << ", " << newValue << ", " << (pBlockOffset ? String (*pBlockOffset) : String ("NULL")) << ")\n";
-
+            signed char Update (const keyType& key, const valueType& newValue, uint32_t *pBlockOffset = NULL) {
                 bool reuseTheSameBlock = false;
 
                 if (!__dataFile__) { 
@@ -504,28 +386,19 @@
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
-
-                if constexpr (is_same<valueType, String>::value)
-                    if (!newValue) { // if newValue construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key) || !lstd::__is_valid__ (newValue)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
 
-                // 1. get blockOffset
-                if (!pBlockOffset) { // find block offset if not provided by the calling program
-      
+                if (!pBlockOffset) {
                     lstd::map<keyType, uint32_t>::clearErrorFlags ();
                     auto p = lstd::map<keyType, uint32_t>::find (key);
-                    if (!p) { // if not found
+                    if (!p) {
                         signed char e = lstd::map<keyType, uint32_t>::errorFlags ();
-                        if (e) { // error
+                        if (e) {
                             __errorFlags__ |= e;
                             Unlock ();  
                             return e;
@@ -536,45 +409,38 @@
                         }
                     }
                     pBlockOffset = &(p->second);
-                    // DEBUG: cout << "   blockOffset (found in map):" << *pBlockOffset << endl;
-                } else {
-                    // DEBUG: cout << "   blockOffset (provided a s argument):" << *pBlockOffset << endl;
                 }
 
-                // 2. read the block size and stored key
                 int16_t blockSize;
                 size_t newBlockSize;
                 keyType storedKey;
                 valueType storedValue;
 
-                signed char e  = __readBlock__ (blockSize, storedKey, storedValue, *pBlockOffset, true);
-                if (e) { // != OK
+                signed char e = __readBlock__ (blockSize, storedKey, storedValue, *pBlockOffset, true);
+                if (e) {
                     Unlock ();  
                     return err_file_io;
                 } 
-
-                // DEBUG: cout << "   blockSize:" << blockSize << endl;
                 
                 if (blockSize <= 0 || storedKey != key) {
                     __errorFlags__ |= err_data_changed;
                     Unlock ();  
-                    return err_data_changed; // shouldn't happen, but check anyway ...
+                    return err_data_changed;
                 }
 
-                // 3. calculate new block and data size
-                size_t dataSize = sizeof (int16_t); // block size information
+                size_t dataSize = sizeof (int16_t);
                 newBlockSize = dataSize;
-                if constexpr (is_same<keyType, String>::value) {
-                    dataSize += (key.length () + 1); // add 1 for closing 0
-                    newBlockSize += (key.length () + 1) + 0.5 + (key.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__; // add PCT_FREE for Strings
-                } else { // fixed size key
+                if constexpr (lstd::is_same<keyType, String>::value) {
+                    dataSize += (key.length () + 1);
+                    newBlockSize += (key.length () + 1) + 0.5 + (key.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__;
+                } else {
                     dataSize += sizeof (keyType);
                     newBlockSize += sizeof (keyType);
                 }                
-                if constexpr (is_same<valueType, String>::value) {
-                    dataSize += (newValue.length () + 1); // add 1 for closing 0
-                    newBlockSize += (newValue.length () + 1) + 0.5 + (newValue.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__; // add PCT_FREE for Strings
-                } else { // fixed size value
+                if constexpr (lstd::is_same<valueType, String>::value) {
+                    dataSize += (newValue.length () + 1);
+                    newBlockSize += (newValue.length () + 1) + 0.5 + (newValue.length () + 1) * __KEY_VALUE_DATABASE_PCT_FREE__;
+                } else {
                     dataSize += sizeof (valueType);
                     newBlockSize += sizeof (valueType);
                 }
@@ -584,26 +450,18 @@
                     return err_bad_alloc;
                 }
 
-                // DEBUG: cout << "   newBlockSize:" << newBlockSize << endl;
-
-                // 4. decide where to write the new value: existing block or a new one
-                if (dataSize <= blockSize) { // there is enough space for new data in the existing block - easier case
-                    
+                if (dataSize <= blockSize) {
                     reuseTheSameBlock = true;                    
-                    
-                    // DEBUG: cout << "   reuse the same block\n";
-
-                    uint32_t dataFileOffset = *pBlockOffset + sizeof (int16_t); // skip block size information
-                    if constexpr (is_same<keyType, String>::value) {
-                        dataFileOffset += (key.length () + 1); // add 1 for closing 0
-                    } else { // fixed size key
+                    uint32_t dataFileOffset = *pBlockOffset + sizeof (int16_t);
+                    if constexpr (lstd::is_same<keyType, String>::value) {
+                        dataFileOffset += (key.length () + 1);
+                    } else {
                         dataFileOffset += sizeof (keyType);
                     }                
 
-                    // 5. write new value to __dataFile__
                     int16_t bufferSize;
                     byte *pBuffer;
-                    if constexpr (is_same<valueType, String>::value) {
+                    if constexpr (lstd::is_same<valueType, String>::value) {
                         bufferSize = (newValue.length () + 1);
                         pBuffer = (byte *) newValue.c_str ();
                     } else {
@@ -612,15 +470,12 @@
                     }
 
                     if (__writeAndFlush__ (pBuffer, bufferSize, dataFileOffset) != err_ok) {
-                        __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
+                        __dataFile__.close ();
                         __errorFlags__ |= err_file_io;
                         Unlock ();  
                         return err_file_io;
                     }
-                    // success
-
-                } else { // existing block is not big eneugh, we'll need a new block - more difficult case
-                    // 6. search __freeBlocksList__ for most suitable free block, if it exists
+                } else {
                     int freeBlockIndex = -1;
                     uint32_t minWaste = 0xFFFFFFFF;
                     for (int i = 0; i < __freeBlocksList__.size (); i ++) {
@@ -630,22 +485,14 @@
                         }
                     }
 
-                    // 7. reposition __dataFile__ pointer
                     uint32_t newBlockOffset;          
-                    if (freeBlockIndex == -1) { // append data to the end of __dataFile__
-                        
-                        // DEBUG: cout << "   append new block to the end of data file:" << __dataFileSize__ << endl;
-                        
+                    if (freeBlockIndex == -1) {
                         newBlockOffset = __dataFileSize__;
-                    } else { // writte data to free block in __dataFile__
-
-                        // DEBUG: cout << "   deleted block to reuse:" << freeBlockIndex << ":" << __freeBlocksList__ [freeBlockIndex].blockOffset << endl;
-
+                    } else {
                         newBlockOffset = __freeBlocksList__ [freeBlockIndex].blockOffset;
                         newBlockSize = __freeBlocksList__ [freeBlockIndex].blockSize;
                     }
 
-                    // 8. construct the block to be written
                     byte *block = (byte *) malloc (newBlockSize);
                     if (!block) {
                         __errorFlags__ |= err_bad_alloc;
@@ -656,27 +503,24 @@
                     int16_t i = 0;
                     int16_t bs = (int16_t) newBlockSize;
                     memcpy (block + i, &bs, sizeof (bs)); i += sizeof (bs);
-                    if constexpr (is_same<keyType, String>::value) {
-                        size_t l = key.length () + 1; // add 1 for closing 0
+                    if constexpr (lstd::is_same<keyType, String>::value) {
+                        size_t l = key.length () + 1;
                         memcpy (block + i, key.c_str (), l); i += l;
-                    } else { // fixed size key
+                    } else {
                         memcpy (block + i, &key, sizeof (key)); i += sizeof (key);
                     }       
-                    if constexpr (is_same<valueType, String>::value) {
-                        size_t l = newValue.length () + 1; // add 1 for closing 0
+                    if constexpr (lstd::is_same<valueType, String>::value) {
+                        size_t l = newValue.length () + 1;
                         memcpy (block + i, newValue.c_str (), l); i += l;
-                    } else { // fixed size value
+                    } else {
                         memcpy (block + i, &newValue, sizeof (newValue)); i += sizeof (newValue);
                     }
 
-                    // 9. write new block to __dataFile__
                     if (__writeAndFlush__ (block, dataSize, newBlockOffset) != err_ok) {
                         free (block);
-                        // 10. (try to) roll-back
                         newBlockSize = (int16_t) -newBlockSize;
                         if (__writeAndFlush__ ((byte *) &newBlockSize, sizeof (newBlockSize), newBlockOffset) != err_ok) {
-                            // can't roll-back 
-                            __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost he file, this would cause all disk related operations from now on to fail
+                            __dataFile__.close ();
                         }
                         __errorFlags__ |= err_file_io;
                         Unlock (); 
@@ -684,53 +528,41 @@
                     }
                     free (block);
 
-                    // 11. roll-out
                     if (!reuseTheSameBlock) {
-                        if (freeBlockIndex != -1) { // remove the block that we have just used to store the new value from __freeBlockList__
-                            __freeBlocksList__.erase (__freeBlocksList__.begin () + freeBlockIndex); // can't fail
-
-                            // DEBUG: cout << "   __freeBlocksList__ after the free block is beeing reused:" << __freeBlocksList__ << endl; 
+                        if (freeBlockIndex != -1) {
+                            __freeBlocksList__.erase (__freeBlocksList__.begin () + freeBlockIndex);
                         }
 
-                        // mark the bock holding the old value as free
                         blockSize = (int16_t) -blockSize;
                         if (__writeAndFlush__ ((byte *) &blockSize, sizeof (blockSize), *pBlockOffset) != err_ok) {
-                            __dataFile__.close (); // data file is corrupt (it contains two entries with the same key) and it si not likely we can roll it back
+                            __dataFile__.close ();
                             __errorFlags__ |= err_file_io;
                             Unlock (); 
                             return err_file_io;
                         }
                     }
 
-                    // update __freeBlocklist__ vector
-                    __freeBlocksList__.push_back ( {*pBlockOffset, (int16_t) -blockSize} ); // key-value database will continue working even if this fails
-                    // update map index
-                    *pBlockOffset = newBlockOffset; // there is no reason this would fail
+                    __freeBlocksList__.push_back ( {*pBlockOffset, (int16_t) -blockSize} );
+                    *pBlockOffset = newBlockOffset;
                 }
 
                 Unlock ();  
                 return err_ok;
             }
 
-
            /*
-            *  Updates the value associated with the key throught callback function (usefull for counting, etc, when all the calculation should be done while locking is in place)
+            *  Updates the value associated with the key through callback function.
             */
-
-            signed char Update (keyType key, void (*updateCallback) (valueType &value), uint32_t *pBlockOffset = NULL) {
-
-                // DEBUG: cout << "Update with callback (" << key << ", " << "callback" << ", " << (pBlockOffset ? String (*pBlockOffset) : String ("NULL")) << ")\n";
-
+            signed char Update (const keyType& key, void (*updateCallback) (valueType &value), uint32_t *pBlockOffset = NULL) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
 
@@ -754,106 +586,78 @@
                 return err_ok;
             }
 
-
            /*
-            *  Updates or inserts key-value pair
+            *  Updates or inserts key-value pair.
             */
-
-            signed char Upsert (keyType key, valueType newValue) {
-
-                // DEBUG: cout << "Upsert (" << key << ", " << newValue << ")\n";
-
+            signed char Upsert (const keyType& key, const valueType& newValue) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
-
-                if constexpr (is_same<valueType, String>::value)
-                    if (!newValue) { // if newValue construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key) || !lstd::__is_valid__ (newValue)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock ();
                 signed char e = 0;
                 signed char epi = __errorFlags__;
                 if (Insert (key, newValue) == err_not_unique) {
-                    __errorFlags__ = epi; // restore previous error flags, err_not_unique only means that the key already exists which is cvalid for upsert
+                    __errorFlags__ = epi;
                     e = Update (key, newValue, NULL);
                 }
                 Unlock ();
                 return e; 
             }
 
-           /*
-            *  Updates or inserts the value associated with the key throught callback function (usefull for counting, etc, when all the calculation should be done while locking is in place)
-            */
-
-            signed char Upsert (keyType key, void (*updateCallback) (valueType &value), valueType defaultValue) {
+            signed char Upsert (const keyType& key, void (*updateCallback) (valueType &value), const valueType& defaultValue) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
-
-                if constexpr (is_same<valueType, String>::value)
-                    if (!defaultValue) { // if defaultValue construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key) || !lstd::__is_valid__ (defaultValue)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
                 signed char e = Insert (key, defaultValue);
-                if (e) // != OK
+                if (e)
                     e = Update (key, updateCallback);
                 Unlock ();
                 return e; 
             }
 
-           /*
-            *  Updates or inserts the value associated with the key throught callback function (usefull for counting, etc, when all the calculation should be done while locking is in place)
-            */
-
-            signed char Upsert (keyType key, void (*upsertCallback) (valueType &value), uint32_t *pBlockOffset = NULL) {
+            signed char Upsert (const keyType& key, void (*upsertCallback) (valueType &value), uint32_t *pBlockOffset = NULL) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
 
                 valueType value = {};
                 signed char e = FindValue (key, &value); 
                 switch (e) {
-                    case err_ok:        // found
-                                        upsertCallback (value);
-                                        e = Update (key, value, pBlockOffset);
-                                        break;
-                    case err_not_found: // not found
-                                        upsertCallback (value);
-                                        e = Insert (key, value);
-                                        break;
-                    default:            // errror
-                                        __errorFlags__ |= e;
-                                        Unlock ();  
-                                        return e;
+                    case err_ok:
+                        upsertCallback (value);
+                        e = Update (key, value, pBlockOffset);
+                        break;
+                    case err_not_found:
+                        upsertCallback (value);
+                        e = Insert (key, value);
+                        break;
+                    default:
+                        __errorFlags__ |= e;
+                        Unlock ();  
+                        return e;
                 }
                 
                 if (e) {
@@ -865,25 +669,19 @@
                 return err_ok;
             }
 
-
            /*
-            *  Deletes key-value pair, returns OK or one of the error codes.
+            *  Deletes key-value pair.
             */
-
-            signed char Delete (keyType key) {
-                
-                // DEBUG: cout << "Delte (" << key << ")\n";
-
+            signed char Delete (const keyType& key) {
                 if (!__dataFile__) { 
                     __errorFlags__ |= err_file_io;
                     return err_file_io; 
                 }
 
-                if constexpr (is_same<keyType, String>::value)
-                    if (!key) { // if key construction failed
-                        __errorFlags__ |= err_bad_alloc;
-                        return err_bad_alloc;
-                    }
+                if (!lstd::__is_valid__ (key)) {
+                    __errorFlags__ |= err_bad_alloc;
+                    return err_bad_alloc;
+                }
 
                 Lock (); 
 
@@ -893,15 +691,13 @@
                     return err_cant_do_it_now;
                 }
 
-                // 1. get blockOffset
                 uint32_t blockOffset;
                 signed char e = FindBlockOffset (key, blockOffset);
-                if (e) { // != OK
+                if (e) {
                     Unlock (); 
                     return e;
                 }
 
-                // 2. read the block size
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
@@ -914,220 +710,164 @@
                     return err_file_io;
                 }
 
-                if (blockSize < 0) { // the block is alredy free, this shouldn't happen, but check anyway ...
+                if (blockSize < 0) {
                     __errorFlags__ |= err_data_changed;
                     Unlock (); 
                     return err_data_changed; 
                 }
 
-                // 3. erase the key from map
-                e = lstd::map<keyType, uint32_t>::erase (key);
-                if (e) { // != OK
+                lstd::map<keyType, uint32_t>::clearErrorFlags();
+                if (lstd::map<keyType, uint32_t>::erase (key) == 0) {                
+                    signed char e = lstd::map<keyType, uint32_t>::errorFlags();
                     __errorFlags__ |= e;
                     Unlock (); 
                     return e;
                 }
 
-                // 4. write back negative block size designating the block is free now
                 blockSize = -blockSize;
                 if (__writeAndFlush__ ((byte *) &blockSize, sizeof (blockSize), blockOffset) != err_ok) {
-                    // 5. (try to) roll-back
                     if (!lstd::map<keyType, uint32_t>::emplace (key, blockOffset).second)
-                        __dataFile__.close (); // memory key value pairs and disk data file are synchronized any more - it is better to clost the file, this would cause all disk related operations from now on to fail
+                        __dataFile__.close ();
                     __errorFlags__ |= err_file_io;
                     Unlock (); 
                     return err_file_io;
                 }
 
-                // 5. roll-out
-                // add the block to __freeBlockList__
                 blockSize = -blockSize;
-                __freeBlocksList__.push_back ( {blockOffset, blockSize} ); // key-value database can continue working even if this fails
+                __freeBlocksList__.push_back ( {blockOffset, blockSize} );
 
                 Unlock ();  
                 return err_ok;
             }
 
-
            /*
-            *  [] operator enables key-valu database elements to be conveniently addressed by their keys like:
-            *
-            *    value = kvp [key];
-            *       or
-            *    kvp [key] = value;
+            *  Proxy class for operator []
             */
-
-            // Proxy class declaration
             class Proxy {
 
                 private:
                     keyValueDatabase *__parent__;
-                    keyType __key__;
+                    const keyType& __key__;
 
                 public:
-                    Proxy (keyValueDatabase *parent, keyType *key) {
-                        __parent__ = parent;
-                        __key__ = *key;
+                    Proxy (keyValueDatabase *parent, const keyType& key) : __parent__ (parent), __key__ (key) {}
 
-                        if constexpr (is_same<keyType, String>::value)
-                            if (!__key__) { // if __key__ construction failed
-                                __parent__->__errorFlags__ |= err_bad_alloc;
-                            }
-
-                        __parent__->Lock ();
-                    }
-
-                    ~Proxy () {
-                        __parent__->Unlock ();
-                    }
-
-                    // conversion operator to support reading
-                    operator valueType () const {                
+                    // Read value: value = kvp[key]
+                    operator valueType () const {
                         valueType value = {};
+                        if (!lstd::__is_valid__ (__key__)) {
+                            __parent__->__errorFlags__ |= err_bad_alloc;
+                            return value;
+                        }
+
                         signed char e = __parent__->FindValue (__key__, &value);
-                        if (e == err_not_found) // flag err_not_found
-                            __parent__->__errorFlags__ |= err_not_found;
+                        if (e != err_ok)
+                            __parent__->__errorFlags__ |= e;
 
                         return value;
                     }
 
-                    // assignment operator to support writing
-                    Proxy& operator = (valueType value) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] = " << value << endl;
-                        
-                        if constexpr (is_same<valueType, String>::value) {
-                            if (!value) { // if value construction failed
-                                __parent__->__errorFlags__ |= err_bad_alloc;
-                                return *this;
-                            }
+                    // Write value: kvp[key] = value
+                    Proxy& operator= (const valueType& value) {
+                        if (!lstd::__is_valid__ (__key__) || !lstd::__is_valid__ (value)) {
+                            __parent__->__errorFlags__ |= err_bad_alloc;
+                            return *this;
                         }
+
                         __parent__->Upsert (__key__, value);
                         return *this;
                     }
 
-                    // prefix ++ operator
-                    Proxy& operator ++ () {
-
-                        // DEBUG: cout << "++ [" << __key__ << "]" << endl;
-
-                        valueType value = {};
-                        __parent__->FindValue (__key__, &value); // if error or not found we start with 0
-                        ++ value;
-
-                        return operator = (value);
-                    }
-
-                    // postfix ++ operator
-                    valueType operator ++ (int n) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] ++" << endl;
-
-                        static int result = *this;
-                        operator ++ ();
-                        return (valueType) result;
-                    }
-
-                    // prefix -- operator
-                    Proxy& operator -- () {
-                        
-                        // DEBUG: cout << "-- [" << __key__ << "]" << endl;
-
-                        valueType value = {};
-                        __parent__->FindValue (__key__, &value); // if error or not found we start with 0
-                        -- value;
-
-                        return operator = (value);
-                    }
-
-                    // postfix -- operator
-                    valueType operator -- (int n) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] --" << endl;
-
-                        static int result = *this;
-                        operator -- ();
-                        return (valueType) result;
-                    }
-
-                    template<typename T>
-                    Proxy& operator += (T other) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] += " << other << endl;
-
-                        valueType value = {};
-                        if (__parent__->FindValue (__key__, &value)) // error or not found
-                            return *this;
-
-                        if constexpr (is_same<valueType, String>::value) {
-                            if (!other) { // if other construction failed
-                                __parent__->__errorFlags__ |= err_bad_alloc;
-                                return *this;
-                            }
-                            if (!(*(String *) &value).concat (*(String *) &other)) {
-                                __parent__->__errorFlags__ |= err_bad_alloc;
-                                return *this;
-                            }
-                        } else {
-                            value += other;
+                    // Chain assignment: kvp[key1] = kvp[key2]
+                    Proxy& operator= (const Proxy& other) {
+                        if (this != &other) {
+                            valueType val = other;
+                            *this = val;
                         }
-
-                        return operator = (value);
+                        return *this;
                     }
 
-
-                    template<typename T>
-                    Proxy& operator -= (T other) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] -= " << other << endl;
-
-                        valueType value = {};
-                        if (__parent__->FindValue (__key__, &value)) // error or not found
-                            return *this;
-
-                        value -= other;
-                        return operator = (value);
-                    }                    
-
-                    template<typename T>
-                    Proxy& operator *= (T other) {
-                        
-                        // DEBUG: cout << "[" << __key__ << "] *= " << other << endl;
-
-                        valueType value = {};
-                        if (__parent__->FindValue (__key__, &value)) // error or not found
-                            return *this;
-
-                        value *= other;
-                        return operator = (value);
+                    // Prefix ++ (for numeric data types, Strings ignore it)
+                    Proxy& operator++ () {
+                        if constexpr (lstd::is_arithmetic<valueType>::value) {
+                            __parent__->Upsert (__key__, [](valueType& v) { ++v; });
+                        }
+                        return *this;
                     }
 
-                    template<typename T>
-                    Proxy& operator /= (T other) {
+                    // Postfix ++
+                    valueType operator++ (int) {
+                        valueType oldValue = {};
+                        if constexpr (lstd::is_arithmetic<valueType>::value) {
+                            __parent__->Lock ();
+                            signed char e = __parent__->FindValue (__key__, &oldValue);
+                            if (e == err_not_found)
+                                oldValue = 0;
+                            else if (e != err_ok) {
+                                __parent__->__errorFlags__ |= e;
+                                __parent__->Unlock ();
+                                return oldValue;
+                            }
+                            __parent__->Upsert (__key__, oldValue + 1);
+                            __parent__->Unlock ();
+                        }
+                        return oldValue;
+                    }
 
-                        // DEBUG: cout << "[" << __key__ << "] /= " << other << endl;
+                    // Prefix --
+                    Proxy& operator-- () {
+                        if constexpr (lstd::is_arithmetic<valueType>::value) {
+                            __parent__->Upsert (__key__, [](valueType& v) { --v; });
+                        }
+                        return *this;
+                    }
 
-                        valueType value = {};
-                        if (__parent__->FindValue (__key__, &value)) // error or not found
-                            return *this;
-
-                        value /= other;
-                        return operator = (value);
-                    }                    
+                    // Postfix --
+                    valueType operator-- (int) {
+                        valueType oldValue = {};
+                        if constexpr (lstd::is_arithmetic<valueType>::value) {
+                            __parent__->Lock ();
+                            signed char e = __parent__->FindValue (__key__, &oldValue);
+                            if (e == err_not_found)
+                                oldValue = 0;
+                            else if (e != err_ok) {
+                                __parent__->__errorFlags__ |= e;
+                                __parent__->Unlock ();
+                                return oldValue;
+                            }
+                            __parent__->Upsert (__key__, oldValue - 1);
+                            __parent__->Unlock ();
+                        }
+                        return oldValue;
+                    }
             };
 
-            // Implementation of operator []
-            Proxy operator [] (keyType key) {
-                return Proxy (this, &key);
+            // operator [] zfor reading and writing through Proxy
+            Proxy operator [] (const keyType& key) {
+                return Proxy (this, key);
             }
 
+            // const operator []
+            const valueType& operator [] (const keyType& key) const {
+                if (!lstd::__is_valid__ (key)) {
+                    const_cast<keyValueDatabase*>(this)->__errorFlags__ |= err_bad_alloc;
+                    return __reset_dummy__ ();
+                }
+
+                valueType& val = __reset_dummy__ ();
+                signed char e = const_cast<keyValueDatabase*>(this)->FindValue (key, &val);
+                if (e != err_ok) {
+                    const_cast<keyValueDatabase*>(this)->__errorFlags__ |= e;
+                    return __reset_dummy__ ();
+                }
+
+                return val;
+            }
 
            /*
-            *  Truncates key-value pairs, returns OK or one of the error codes.
+            *  Truncates key-value pairs.
             */
-
             signed char Truncate () {
-                // remember file name before closing it
                 char dataFileName [255];
                 strcpy (dataFileName, __dataFile__.path ().c_str ());
 
@@ -1140,7 +880,7 @@
 
                     if (__dataFile__) __dataFile__.close (); 
 
-                    __dataFile__ = __fileSystem__.open (dataFileName, "w"); // , true);
+                    __dataFile__ = __fileSystem__.open (dataFileName, "w");
                     if (__dataFile__) {
                         __dataFile__.close (); 
                     } else {
@@ -1149,7 +889,7 @@
                         return err_file_io;
                     }
 
-                    __dataFile__ = __fileSystem__.open (dataFileName, "r+"); // , false);
+                    __dataFile__ = __fileSystem__.open (dataFileName, "r+");
                     if (!__dataFile__) {
                         __errorFlags__ |= err_file_io;
                         Unlock ();  
@@ -1163,36 +903,13 @@
                 return err_ok;
             }
 
-
-           /*
-            *  The following iterator overloading is needed so that the calling program can iterate with key-blockOffset pair instead of key-value (value holding the blockOffset) pair.
-            *  
-            *  Unfortunately iterator's * oprator returns a pointer reather than the reference so the calling program should use "->key" instead of ".key" when
-            *  refering to key (and blockOffset):
-            *
-            *      for (auto p: pkvpA) {
-            *          // keys are always kept in memory and are obtained fast
-            *          Serial.print (p->key); Serial.print (", "); Serial.print (p->blockOffset); Serial.print (" -> "); 
-            *          
-            *          // values are read from disk, obtaining a value may be much slower
-            *          String value;
-            *          keyValueDatabase<int, String>::errorCode e = pkvpA.FindValue (p->key, &value, p->blockOffset);
-            *          if (e == pkvpA.OK) 
-            *              Serial.println (value);
-            *          else
-            *              Serial.printf ("Error: %s\n", pkvpA.errorCodeText (e));
-            *      }
-            */
-
             struct keyBlockOffsetPair {
-                keyType key;          // key
-                uint32_t blockOffset; // __dataFile__ offset of block containing both: key-value pair
+                keyType key;
+                uint32_t blockOffset;
             };        
 
             class iterator : public lstd::map<keyType, uint32_t>::iterator {
                 public:
-            
-                    // there are 2 cases when constructor gets called: begin (pointToFirstPair = true) and end (pointToFirstPair = false) 
                     iterator (keyValueDatabase* pkvp, bool pointToFirstPair) : lstd::map<keyType, uint32_t>::iterator (pkvp, pointToFirstPair) {
                         __pkvp__ = pkvp;
                     }
@@ -1205,67 +922,37 @@
                     }
 
                     keyBlockOffsetPair& operator * () { return (keyBlockOffsetPair&) lstd::map<keyType, uint32_t>::iterator::operator *(); }
-
-                    // this will tell if iterator is valid (if there are not elements the iterator can not be valid)
                     operator bool () const { return __pkvp__->size () > 0; }
 
-
                 private:
-          
                     keyValueDatabase* __pkvp__ = NULL;
-
             };
 
-            iterator begin () { // since only the begin () instance is neede for iteration we'll do the locking here
-                Lock (); // Unlock () will be called in instance destructor
-                __inIteration__ ++; // -- will be called in instance destructor
+            iterator begin () {
+                Lock ();
+                __inIteration__ ++;
                 return iterator (this, true); 
             } 
 
             iterator end () { 
-                Lock (); // Unlock () will be called in instance destructor
-                __inIteration__ ++; // -- will be called in instance destructor
+                Lock ();
+                __inIteration__ ++;
                 return iterator (this, false); 
             } 
 
-
-           /*
-            *  Finds min and max keys in keyValueDatabase.
-            *
-            *  Example:
-            *  
-            *    auto firstElement = pkvpA.first_element ();
-            *    if (firstElement) // check if first element is found (if pkvpA is not empty)
-            *        Serial.printf ("first element (min key) of pkvpA = %i\n", (*firstElement)->key);
-            */
-
             iterator first_element () { 
-                Lock (); // Unlock () will be called in instance destructor
-                __inIteration__ ++; // -- will be called in instance destructor
-
                 if (size () == 0)
-                    return end ();  // return end () to notify key-value database is empty
-
-                return begin ();    // return iterator (this, this->height ());  // call the 'begin' constructor
+                    return end ();
+                return begin ();
             }
 
             iterator last_element () {
-                Lock (); // Unlock () will be called in instance destructor
-                __inIteration__ ++; // -- will be called in instance destructor
-
                 if (size () == 0)
-                    return end ();   // return end () to notify key-value database is empty
-
+                    return end ();
                 iterator it = end ();
-                --it;               // points to the last element
-
+                --it;
                 return it;
             }
-
-
-           /*
-            * Locking mechanism
-            */
 
             void Lock () { 
                 xSemaphoreTakeRecursive (__semaphore__, portMAX_DELAY); 
@@ -1275,31 +962,14 @@
                 xSemaphoreGiveRecursive (__semaphore__); 
             }
 
-/*
-            void debug (const char * msg = "") {
-                cout << "\n   --- DEBUG: " << msg << " ---\n";
-                cout << "   map:" << static_cast<lstd::map<keyType, uint32_t>&>(*this) << endl;
-                cout << "   __freeBlocksList__:" << __freeBlocksList__ << endl; 
-            }
-*/
-
         private:
 
             threadSafeFS::File __dataFile__;
             unsigned long __dataFileSize__ = 0;
 
-
-
-           /*
-            *   Writes block to __dataFile__, returns error or sucess
-            *
-            *   Low-level IO function
-            */
-
             signed char __writeAndFlush__ (byte *block, uint16_t blockSize, uint32_t blockOffset) {
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
                     __errorFlags__ |= err_file_io;
-                    // DEBUG: cout << "   seek error in __writeAndFlush__ (...," << blockSize << ", " << blockOffset << ")\n"; 
                     return err_file_io;
                 }
 
@@ -1311,7 +981,6 @@
 
                 if (written != blockSize || newExpectedFileSize != __dataFile__.size ()) {
                     __errorFlags__ |= err_file_io;
-                    // DEBUG: cout << "   write error in __writeAndFlush__ (...," << blockSize << ", " << blockOffset << ")   written=" << written << ", blockSize=" << blockSize << ", newExpectedFileSize=" << newExpectedFileSize << ", __dataFile__.size ()=" << __dataFile__.size () << ", appendFile=" << appendFile << endl;
                     return err_file_io;
                 }
 
@@ -1320,87 +989,61 @@
             }
 
             lstd::vector<freeBlockType> __freeBlocksList__;
-
             SemaphoreHandle_t __semaphore__ = xSemaphoreCreateRecursiveMutex (); 
-
             int __inIteration__ = 0;
 
-            // som boards do no thave is_same implemented, so we have to imelement it ourselves: https://stackoverflow.com/questions/15200516/compare-typedef-is-same-type
-            template<typename T, typename U> struct is_same { static const bool value = false; };
-            template<typename T> struct is_same<T, T> { static const bool value = true; };
-
-
-           /*
-            *  Reads the value from __dataFile__.
-            *  
-            *  Returns success, in case of error it also sets lastErrorCode.
-            *
-            *  This function does not handle the __semaphore__.
-            */
-
             signed char __readBlock__ (int16_t& blockSize, keyType& key, valueType& value, uint32_t blockOffset, bool skipReadingValue = false) {
-                // reposition file pointer to the beginning of a block
                 if (!__dataFile__.seek (blockOffset, SeekSet)) {
                     __errorFlags__ |= err_file_io;
                     return err_file_io;
                 }
 
-                // read block size
                 if (__dataFile__.read ((uint8_t *) &blockSize, sizeof (int16_t)) != sizeof (blockSize)) {
-                    __errorFlags__ |= err_file_io;                    
+                    __errorFlags__ |= err_file_io;
                     return err_file_io;
                 }
 
-                // if block is free the reading is already done
                 if (blockSize < 0) { 
                     return err_ok;
                 }
 
-                // read key
-                if constexpr (is_same<keyType, String>::value) {
-                    // read the file until 0 is read
+                if constexpr (lstd::is_same<keyType, String>::value) {
                     while (__dataFile__.available ()) { 
-                            char c = (char) __dataFile__.read (); 
-                            if (!c) break;
-                            if (!key.concat (c)) {
-                                __errorFlags__ |= err_bad_alloc;
-                                return err_bad_alloc;
-                            }
+                        char c = (char) __dataFile__.read (); 
+                        if (!c) break;
+                        if (!key.concat (c)) {
+                            __errorFlags__ |= err_bad_alloc;
+                            return err_bad_alloc;
+                        }
                     }
                 } else {
-                    // fixed size key                
                     if (__dataFile__.read ((uint8_t *) &key, sizeof (key)) != sizeof (key)) {
                         __errorFlags__ |= err_file_io;
                         return err_file_io;
                     }                                
                 }
 
-                // read value
                 if (!skipReadingValue) {
-                    if constexpr (is_same<valueType, String>::value) {
-                        // read the file until 0 is read               
-                        while (__dataFile__.available ()) { 
-                                char c = (char) __dataFile__.read (); 
-                                if (!c) break;
-                                if (!value.concat (c)) {
-                                    __errorFlags__ |= err_bad_alloc;
-                                    return err_bad_alloc;     
-                                }
+                    if constexpr (lstd::is_same<valueType, String>::value) {
+                        while (__dataFile__.available ()) {
+                            char c = (char) __dataFile__.read ();
+                            if (!c) break;
+                            if (!value.concat (c)) {
+                                __errorFlags__ |= err_bad_alloc;
+                                return err_bad_alloc;     
+                            }
                         }
                     } else {
-                        // fixed size value               
                         if (__dataFile__.read ((uint8_t *) &value, sizeof (value)) != sizeof (value)) {
                             __errorFlags__ |= err_file_io;
-                            return err_file_io;      
+                            return err_file_io;
                         }                                
                     }
                 }
 
                 return err_ok;
             }
-
     };
-
 
     #ifndef __FIRST_LAST_ELEMENT__
         #define __FIRST_LAST_ELEMENT__
@@ -1412,6 +1055,5 @@
         typename T::iterator last_element (T& obj) { return obj.last_element (); }
 
     #endif
-
 
 #endif
