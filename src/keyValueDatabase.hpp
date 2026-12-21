@@ -601,12 +601,16 @@
                 }
 
                 Lock ();
-                signed char e = 0;
-                signed char epi = __errorFlags__;
-                if (Insert (key, newValue) == err_not_unique) {
-                    __errorFlags__ = epi;
+                signed char e = err_ok;
+                uint32_t blockOffset;
+                
+                // Check if key already exists
+                if (FindBlockOffset (key, blockOffset) == err_ok) {
                     e = Update (key, newValue, NULL);
+                } else {
+                    e = Insert (key, newValue);
                 }
+                
                 Unlock ();
                 return e; 
             }
@@ -623,9 +627,13 @@
                 }
 
                 Lock (); 
-                signed char e = Insert (key, defaultValue);
-                if (e)
-                    e = Update (key, updateCallback);
+                signed char e = err_ok;
+                uint32_t blockOffset;
+                if (FindBlockOffset (key, blockOffset) == err_ok) {
+                    e = Update (key, updateCallback, &blockOffset);
+                } else {
+                    e = Insert (key, defaultValue);
+                }
                 Unlock ();
                 return e; 
             }
